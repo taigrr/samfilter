@@ -4,12 +4,60 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
+
+func TestFilterSAM_StreamingPreservesOutput(t *testing.T) {
+	const header = "@CO\tkeep  spaces\tand tabs"
+	const record = "read2\t0\tchr1\t200\t60\t4M\t*\t0\t0\tACGT\t*\tZZ:Z:two  words"
+	const lastRecord = "read20\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*"
+	inputLines := []string{
+		header,
+		"read1\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*", // Before the first ID.
+		record,
+		"read2suffix\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*", // Prefix is not a match.
+		"read3\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*",       // After the last ID.
+		"",
+		" \t ",
+		record, // Repeated alignments must not be deduplicated.
+		lastRecord,
+	}
+	want := strings.Join([]string{header, record, record, lastRecord}, "\n") + "\n"
+	readers := []struct {
+		name string
+		wrap func(io.Reader) io.Reader
+	}{
+		{"direct", func(reader io.Reader) io.Reader { return reader }},
+		{"one-byte", iotest.OneByteReader},
+		{"half", iotest.HalfReader},
+		{"data-with-EOF", iotest.DataErrReader},
+	}
+	for _, newline := range []string{"\n", "\r\n"} {
+		for _, finalNewline := range []bool{false, true} {
+			for _, reader := range readers {
+				t.Run(fmt.Sprintf("%q/final-newline=%t/%s", newline, finalNewline, reader.name), func(t *testing.T) {
+					input := strings.Join(inputLines, newline)
+					if finalNewline {
+						input += newline
+					}
+					var output bytes.Buffer
+					if err := filterSAM(reader.wrap(strings.NewReader(input)), &output, []string{"read2", "read20"}); err != nil {
+						t.Fatal(err)
+					}
+					if got := output.String(); got != want {
+						t.Fatalf("output = %q, want %q", got, want)
+					}
+				})
+			}
+		}
+	}
+}
 
 func TestFilterSAM(t *testing.T) {
 	input := strings.Join([]string{
